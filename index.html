@@ -25,6 +25,9 @@ input[type=number]{-moz-appearance:textfield;}
 <body>
 <div id="root"></div>
 <script type="text/babel">
+// TradeEdge AI — Dec 18 2026 fixes: (1) real New York clock, (2) Prove-It tracks MFE from second 0,
+// (3) exit counters count closed 1-min candles, (4) Alpaca snapshot VWAP + EMA/RSI on 1-min closes,
+// (5) warm-up candle field names. Search "FIX 1".."FIX 5" for each change.
 const {useState,useEffect,useRef,useReducer,useMemo} = React;
 const {LineChart,Line,XAxis,YAxis,Tooltip,ResponsiveContainer,ReferenceLine,AreaChart,Area} = Recharts;
 
@@ -183,9 +186,15 @@ const fmtPct=(n,d=2)=>n===null||n===undefined?"—":`${n>=0?"+":""}${n.toFixed(d
 const nowIso=()=>new Date().toISOString();
 const shortTime=iso=>iso?new Date(iso).toLocaleTimeString(undefined,{hour12:false}):"—";
 
+// FIX 1 (Dec 2026): real New York time. The old version assumed ET was always UTC−4, so from
+// November to March (EST, UTC−5) the bot's whole day ran one hour early: its "9:30 open" was
+// really 8:30 premarket, the 10:30 cutoff landed on the real open, and EOD close fired at 2:30.
+// Intl handles daylight saving automatically.
+const NY_FMT=new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",hour:"numeric",minute:"numeric",hourCycle:"h23"});
 const getEST=()=>{
-  const est=new Date(new Date().getTime()-(4*3600000));
-  const h=est.getUTCHours(),m=est.getUTCMinutes();
+  const parts=NY_FMT.formatToParts(new Date());
+  const h=Number(parts.find(p=>p.type==="hour").value)%24;
+  const m=Number(parts.find(p=>p.type==="minute").value);
   const minsFromOpen=(h-9)*60+(m-30);
   return{h,m,minsFromOpen,isPreMarket:h>=4&&minsFromOpen<0,isMarketOpen:minsFromOpen>=0&&minsFromOpen<=390};
 };
@@ -251,7 +260,8 @@ const getMkt=t=>{
   if(!mktData[t])mktData[t]={
     price:0,prevClose:0,open:0,preMarketHigh:0,
     volume:0,
-    priceHistory:[],   // raw ticks
+    priceHistory:[],   // CLOSED 1-minute candle closes (FIX 4) — use liveCloses(d) to add the forming candle
+    snapVwap:0,        // VWAP from Alpaca's snapshot (FIX 4) — authoritative when present
     candles1m:[],      // 1m OHLCV
     currentCandle:null,
     candles5m:[],      // 5m OHLCV — used for 5-min RSI in Quality Setup lane
@@ -294,6 +304,9 @@ const getMkt=t=>{
   return mktData[t];
 };
 
+// FIX 4 (Dec 2026): indicator series = closed 1-minute closes plus the forming candle's latest price.
+const liveCloses=d=>{const a=(d.priceHistory||[]).slice();if(d.currentCandle&&d.currentCandle.close>0)a.push(d.currentCandle.close);return a;};
+
 function calcEMA(prices,period){
   if(prices.length<period)return prices[prices.length-1]||0;
   const k=2/(period+1);
@@ -302,7 +315,10 @@ function calcEMA(prices,period){
   return ema;
 }
 
-function calcRSI(prices){
+// FIX 4 (Dec 2026): RSI over the last 14 changes of 1-minute closes (was: every trade print in a
+// 100-print window, which measured a few seconds of noise on an active gapper).
+function calcRSI(pricesIn,period=14){
+  const prices=(pricesIn||[]).slice(-(period+1));
   if(prices.length<2)return 50;
   let g=0,l=0;
   for(let i=1;i<prices.length;i++){const d=prices[i]-prices[i-1];if(d>0)g+=d;else l+=Math.abs(d);}
@@ -506,7 +522,11 @@ function updateMkt(ticker,price,volume,prevClose,open){
   if(open>0)d.open=open;
   if(d.prevClose>0)d.gapPct=((d.open||price)-d.prevClose)/d.prevClose*100;
   if(minsFromOpen<0&&price>d.preMarketHigh)d.preMarketHigh=price;
-  if(volume>0){d.vwapNum+=price*volume;d.vwapDen+=volume;d.vwap=d.vwapDen>0?d.vwapNum/d.vwapDen:price;d.volume+=volume;}
+  if(volume>0){d.vwapNum+=price*volume;d.vwapDen+=volume;d.volume+=volume;}
+  // FIX 4 (Dec 2026): Alpaca's snapshot VWAP (set every scan) is the real session VWAP. The bot's own
+  // accumulator only starts when the tab opens and double-counts scan volume, so it is used ONLY as
+  // a fallback when no snapshot VWAP exists yet. (Before: every live trade overwrote the real VWAP.)
+  d.vwap=d.snapVwap>0?d.snapVwap:(d.vwapDen>0?d.vwapNum/d.vwapDen:price);
   // ── Premarket-specific indicators (4:00am–9:30am ET) ──────────────────────
   if(minsFromOpen<0){
     // Premarket session high/low
@@ -528,15 +548,14 @@ function updateMkt(ticker,price,volume,prevClose,open){
   // First candle tracking
   if(minsFromOpen===0){if(price>d.firstCandleHigh)d.firstCandleHigh=price;if(d.firstCandleLow===0||price<d.firstCandleLow)d.firstCandleLow=price;}
   if(minsFromOpen===1&&!d.firstCandleDone)d.firstCandleDone=true;
-  // Price history & EMAs
-  d.priceHistory.push(price);if(d.priceHistory.length>100)d.priceHistory.shift();
-  if(d.priceHistory.length>=9)d.ema9=calcEMA(d.priceHistory,9);
-  if(d.priceHistory.length>=21)d.ema21=calcEMA(d.priceHistory,21);
-  if(d.priceHistory.length>=50)d.ema50=calcEMA(d.priceHistory,50);
   // 1m candle building
   const minKey=`${h}:${String(m).padStart(2,"0")}`;
   if(!d.currentCandle||d.currentCandle.key!==minKey){
-    if(d.currentCandle)d.candles1m.push({...d.currentCandle});
+    if(d.currentCandle){
+      d.candles1m.push({...d.currentCandle});
+      // FIX 4: the indicator series is built from CLOSED 1-minute candles, not every trade print
+      d.priceHistory.push(d.currentCandle.close);if(d.priceHistory.length>100)d.priceHistory.shift();
+    }
     if(d.candles1m.length>60)d.candles1m.shift();
     d.currentCandle={key:minKey,open:price,high:price,low:price,close:price,volume:volume||0,t:now};
   } else {
@@ -545,6 +564,11 @@ function updateMkt(ticker,price,volume,prevClose,open){
     d.currentCandle.close=price;
     d.currentCandle.volume+=(volume||0);
   }
+  // Price history & EMAs — FIX 4: EMA9/21/50 on 1-minute closes (plus the forming candle)
+  {const series=liveCloses(d);
+  if(series.length>=9)d.ema9=calcEMA(series,9);
+  if(series.length>=21)d.ema21=calcEMA(series,21);
+  if(series.length>=50)d.ema50=calcEMA(series,50);}
   // 5m candle building — bucket minutes into 5-min slots (0-4 = slot 0, 5-9 = slot 1, etc.)
   const fiveMinSlot=Math.floor(m/5)*5;
   const fiveMinKey=`${h}:${String(fiveMinSlot).padStart(2,"0")}`;
@@ -680,7 +704,7 @@ function checkEntry(ticker,s){
   const d=getMkt(ticker);
   const{minsFromOpen,isMarketOpen,isPreMarket}=getEST();
   const now=Date.now();
-  const rsi=calcRSI(d.priceHistory);
+  const rsi=calcRSI(liveCloses(d));
 
   // ═══════════════════════════════════════════════════════════════════════
   // PREMARKET STRATEGY (Option C) — dedicated indicators, limit-order entries
@@ -1396,7 +1420,10 @@ async function prewarmTicker(sym,creds){
     }
     // Seed candles1m with recent bars
     if(d.candles1m.length<10){
-      d.candles1m=bars.slice(-30).map(b=>({o:b.o,h:b.h,l:b.l,c:b.c,v:b.v||0,t:new Date(b.t).getTime()}));
+      // FIX 5 (Dec 2026): use the same field names the rest of the bot reads (open/high/low/close/volume).
+      // Before: o/h/l/c/v, so every filter read undefined — expansion-bar and must-be-rising let
+      // everything through on new tickers, and the swing-low stop and ATR came out empty (NaN).
+      d.candles1m=bars.slice(-30).map(b=>({open:b.o,high:b.h,low:b.l,close:b.c,volume:b.v||0,t:new Date(b.t).getTime(),warmup:true}));
     }
     prewarmCache[sym]={primedAt:Date.now(),fetching:false};
     return true;
@@ -1918,7 +1945,7 @@ function App(){
       const vwap=snap.dailyBar?.vw||0;
       if(!price)continue;
       updateMkt(sym,price,minuteVol,prevClose,open);
-      if(vwap>0)getMkt(sym).vwap=vwap;
+      if(vwap>0){getMkt(sym).snapVwap=vwap;getMkt(sym).vwap=vwap;} // FIX 4: keep the real VWAP
       // Compute proper time-scaled RVOL from cached 20-day avg
       const avgVol=avgVolCache[sym]?.avgVol||0;
       getMkt(sym).rvol=computeRvol(dayVol,avgVol,minsFromOpen);
@@ -2181,10 +2208,13 @@ return{...prev,[sym]:next};});}}}}catch(err){}};ws.onerror=()=>setWsStatus("erro
         }
         continue;
       }
-      if(holdMs<60000)continue; // min 60s hold (skipped for EOD above)
-      // Update MFE/MAE — track peak and trough during the trade for reports
+      // Update MFE/MAE — track peak and trough during the trade for reports AND for Prove-It.
+      // FIX 2 (Dec 2026): tracked from the very first second. Before, this ran only after the 60s
+      // min-hold, so a trade that ticked green in its first minute and then dipped was scratched as
+      // NO_LIFE — exactly the early-green entries the July trade study found carry the edge.
       if(px>(trade.maxPrice||trade.entry))trade.maxPrice=px;
       if(px<(trade.minPrice||trade.entry))trade.minPrice=px;
+      if(holdMs<60000)continue; // min 60s hold (skipped for EOD above)
       const counter=getCounter(trade.ticker);
       const uplPct=((px-trade.entry)/trade.entry)*100;
       // Track the highest price reached during the runner phase (after Stage 2).
@@ -2288,6 +2318,12 @@ return{...prev,[sym]:next};});}}}}catch(err){}};ws.onerror=()=>setWsStatus("erro
       // When OFF — or before Stage 2 — the original (1)-(7) chain in the else runs unchanged.
       // ═══════════════════════════════════════════════════════════════════
       // Skip the runner/exit chain entirely if a prior check (e.g. NO_LIFE) already set hit.
+      // FIX 3: has THIS stock closed a new live 1-minute candle since we last looked? (counters below
+      // advance once per closed candle, never per price update)
+      const lastClosedC=(d.candles1m&&d.candles1m.length)?d.candles1m[d.candles1m.length-1]:null;
+      const openedMsC=new Date(trade.openedAt).getTime();
+      const exitCandle=(lastClosedC&&lastClosedC.t&&!lastClosedC.warmup&&lastClosedC.t>=openedMsC-60000&&lastClosedC.t!==trade.lastExitCandleT)?lastClosedC:null;
+      if(exitCandle)trade.lastExitCandleT=exitCandle.t;
       if(!hit){
       if(s.grokRunnerEnabled&&trade.stage2Done){
         const gUplPct=((px-trade.entry)/trade.entry)*100;
@@ -2296,11 +2332,11 @@ return{...prev,[sym]:next};});}}}}catch(err){}};ws.onerror=()=>setWsStatus("erro
         else {
           const gTrail=calcDynamicTrail(trade,d,px,s);
           if(gTrail>trade.sl)trade.sl=gTrail;                                                 // ratchet SL up only
-          const gRsi=calcRSI(d.priceHistory);
+          const gRsi=calcRSI(liveCloses(d));
           if(px<=gTrail){ hit="GROK_TRAIL";resetCounter(trade.ticker); }                      // fell off the peak
           else if(gRsi>=(s.runnerRsiScaleOut||88)){ hit="GROK_RSI";resetCounter(trade.ticker); }
           else if(s.runnerVolumeFadeExit&&d.rvol>0&&d.rvol<(s.runnerVolumeFadeRvol||1.5)){
-            trade.grokVolLow=(trade.grokVolLow||0)+1;
+            if(exitCandle)trade.grokVolLow=(trade.grokVolLow||0)+1; // FIX 3: once per closed 1-min candle
             if(trade.grokVolLow>=(s.runnerVolumeFadeTicks||5)){ hit="GROK_VOL_FADE";resetCounter(trade.ticker); }
           } else {
             trade.grokVolLow=0;
@@ -2327,8 +2363,10 @@ return{...prev,[sym]:next};});}}}}catch(err){}};ws.onerror=()=>setWsStatus("erro
         // Was this position opened during premarket (before 9:30 today)?
         const openedMs=new Date(trade.openedAt).getTime();
         const nowD=new Date();
-        const openBell=new Date(nowD); openBell.setHours(9,30,0,0); // today's 9:30 ET assuming app runs in ET
-        const enteredPremarket=openedMs<openBell.getTime();
+        // FIX 1: use the ET minutes-from-open recorded at entry instead of the browser's local clock
+        const ctxMins=trade.entryContext&&typeof trade.entryContext.minsFromOpen==="number"?trade.entryContext.minsFromOpen:null;
+        const openBell=new Date(nowD); openBell.setHours(9,30,0,0);
+        const enteredPremarket=ctxMins!==null?ctxMins<0:openedMs<openBell.getTime();
         // Seconds since the regular-session open (only meaningful once market is open)
         const secsSinceOpen=est.isMarketOpen?(est.minsFromOpen*60+nowD.getSeconds()):99999;
         const inOpenGrace=s.openGraceEnabled&&est.isMarketOpen&&enteredPremarket&&secsSinceOpen<=(s.openGraceSecs||45);
@@ -2341,7 +2379,7 @@ return{...prev,[sym]:next};});}}}}catch(err){}};ws.onerror=()=>setWsStatus("erro
       }
 
       // (3) RSI exhaustion — only fires on the runner (after Stage 2), when momentum is overheating
-      else if(trade.stage2Done&&calcRSI(d.priceHistory)>=(s.runnerRsiExit||82)){
+      else if(trade.stage2Done&&calcRSI(liveCloses(d))>=(s.runnerRsiExit||82)){
         hit="RSI_EXIT";resetCounter(trade.ticker);
       }
 
@@ -2353,34 +2391,26 @@ return{...prev,[sym]:next};});}}}}catch(err){}};ws.onerror=()=>setWsStatus("erro
         }
       }
 
-      // (5) VWAP stop — 3 consecutive ticks below VWAP by more than the buffer. Pre-runner too.
-      // CRITICAL: only applies if the trade ENTERED above VWAP. If you entered below VWAP
-      // (e.g. a dip-buy scalp where VWAP sits high from an earlier premarket spike), VWAP was
-      // never your support — so "losing" it is meaningless and would kick the runner out instantly,
-      // before it can run. Those trades rely on structural SL + EMA trail instead.
-      // The buffer is WIDER in premarket: price oscillates around VWAP as normal noise there, so a
-      // tight 0.2% buffer ejects good trades in 60s (CHAI/SUNE/ABAT). Premarket gets ~1.5% of room.
-      const vwapStopBuf=(est.isPreMarket?(s.vwapStopBufferPctPre||1.5):(s.vwapStopBufferPct||0.2))/100;
-      if(!hit&&trade.enteredAboveVwap&&d.vwap>0&&px<d.vwap*(1-vwapStopBuf)){
-        counter.vwapBelow++;counter.rvolLow=0;counter.redCandles=0;
+      // (5)-(7) FIX 3 (Dec 2026): these counters now count THIS stock's CLOSED 1-minute candles.
+      // Before, this whole effect re-ran on every price update from ANY of up to 100 subscribed
+      // tickers, so "3 ticks below VWAP" / "3 below EMA9" / "5 low-RVOL ticks" could all fire in a
+      // fraction of a second on noise. Now: VWAP_STOP = 3 straight 1-min closes below VWAP,
+      // EMA9_TRAIL = 3 straight closes below EMA9 (runner only), RVOL_FADE = 5 straight minutes of
+      // low RVOL. The structural SL and the resting stop on Alpaca still cover fast collapses.
+      // (5) VWAP stop — only if the trade ENTERED above VWAP (otherwise VWAP was never support).
+      // Wider buffer premarket, where price oscillates around VWAP as normal noise.
+      if(!hit&&exitCandle){
+        const c=exitCandle.close;
+        const vwapStopBuf=(est.isPreMarket?(s.vwapStopBufferPctPre||1.5):(s.vwapStopBufferPct||0.2))/100;
+        counter.vwapBelow=(trade.enteredAboveVwap&&d.vwap>0&&c<d.vwap*(1-vwapStopBuf))?counter.vwapBelow+1:0;
+        // (6) EMA9 trail — after Stage 2 only; before that it is too aggressive for a developing trade
+        counter.redCandles=(trade.stage2Done&&d.ema9>0&&c<d.ema9*0.998)?counter.redCandles+1:0;
+        // (7) RVOL fade — momentum dying
+        counter.rvolLow=(d.rvol>0&&d.rvol<s.rvolExit)?counter.rvolLow+1:0;
         if(counter.vwapBelow>=3){hit="VWAP_STOP";resetCounter(trade.ticker);}
+        else if(counter.redCandles>=3){hit="EMA9_TRAIL";resetCounter(trade.ticker);}
+        else if(counter.rvolLow>=5){hit="RVOL_FADE";resetCounter(trade.ticker);}
       }
-
-      // (6) EMA9 trailing stop — 3 closes below EMA9 after Stage 2 (runner only).
-      // Before Stage 2, EMA9 trail is too aggressive — we still want to give the position
-      // room to develop. Once Stage 2 hits, we're protecting profit so tighter trail makes sense.
-      else if(!hit&&trade.stage2Done&&d.ema9>0&&px<d.ema9*0.998){
-        counter.redCandles++;
-        if(counter.redCandles>=3){hit="EMA9_TRAIL";resetCounter(trade.ticker);}
-      }
-
-      // (7) RVOL fade — momentum dying. 5 ticks of low RVOL.
-      else if(!hit&&d.rvol>0&&d.rvol<s.rvolExit){
-        counter.rvolLow++;counter.vwapBelow=0;
-        if(counter.rvolLow>=5){hit="RVOL_FADE";resetCounter(trade.ticker);}
-      }
-
-      else if(!hit){resetCounter(trade.ticker);}
       } // end else (existing runner chain — Grok Runner OFF or pre-Stage-2)
       } // end if(!hit) guard — prove-it / prior exits short-circuit the chain
 
@@ -2577,7 +2607,7 @@ return{...prev,[sym]:next};});}}}}catch(err){}};ws.onerror=()=>setWsStatus("erro
           continue;
         }
 
-        setSignals(prev=>[{id:`${ticker}-${Date.now()}`,ticker,direction:"LONG",entry:px,tp,sl,tpPct:s.tpFinalPct,slPct:s.slPct,size,rvol:d.rvol,gapPct:d.gapPct,rsi:calcRSI(d.priceHistory),vwap:d.vwap,ema9:d.ema9,strategy:check.strategy,score:check.score,rr:((tp-px)/(px-sl)),createdAt:nowIso()},...prev].slice(0,50));
+        setSignals(prev=>[{id:`${ticker}-${Date.now()}`,ticker,direction:"LONG",entry:px,tp,sl,tpPct:s.tpFinalPct,slPct:s.slPct,size,rvol:d.rvol,gapPct:d.gapPct,rsi:calcRSI(liveCloses(d)),vwap:d.vwap,ema9:d.ema9,strategy:check.strategy,score:check.score,rr:((tp-px)/(px-sl)),createdAt:nowIso()},...prev].slice(0,50));
 
         let alpacaOrderId=null;
         // Compute share quantity up-front — used by both Alpaca orders and the OPEN dispatch.
@@ -2993,7 +3023,7 @@ return{...prev,[sym]:next};});}}}}catch(err){}};ws.onerror=()=>setWsStatus("erro
               <tbody>
                 {allTickers.slice(0,40).map(ticker=>{
                   const d=tickerData[ticker]||getMkt(ticker);
-                  const rsi=calcRSI(d.priceHistory||[]);
+                  const rsi=calcRSI(liveCloses(d));
                   const score=d.score||0;
                   const check=checkEntry(ticker,settings);
                   const hasPos=trades.openTrades.find(o=>o.ticker===ticker);
